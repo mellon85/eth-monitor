@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::env;
 use std::ffi::CString;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,26 +63,54 @@ pub fn log_msg(level: &str, message: &str) {
     eprintln!("[{}] {}: {}", format_timestamp(), level, message);
 }
 
-pub fn get_carrier(net_dir: &Path) -> u32 {
-    fs::read_to_string(net_dir.join("carrier"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
+pub struct NetPaths {
+    pub carrier: PathBuf,
+    pub speed: PathBuf,
+}
+
+impl NetPaths {
+    pub fn new(net_dir: &Path) -> Self {
+        Self {
+            carrier: net_dir.join("carrier"),
+            speed: net_dir.join("speed"),
+        }
+    }
+
+    pub fn carrier(&self) -> u32 {
+        carrier_from_path(&self.carrier)
+    }
+
+    pub fn speed(&self) -> u32 {
+        speed_from_path(&self.speed)
+    }
+
+    pub fn is_healthy(&self, target_speed: u32) -> bool {
+        self.carrier() == 1 && self.speed() >= target_speed
+    }
+}
+
+fn read_sysfs_i64(path: &Path) -> Option<i64> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = [0u8; 32];
+    let n = file.read(&mut buf).ok()?;
+    std::str::from_utf8(&buf[..n]).ok()?.trim().parse::<i64>().ok()
+}
+
+fn carrier_from_path(path: &Path) -> u32 {
+    read_sysfs_i64(path)
+        .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(0)
 }
 
-pub fn get_speed(net_dir: &Path) -> u32 {
+fn speed_from_path(path: &Path) -> u32 {
     // sysfs returns -1 when the link is down
-    fs::read_to_string(net_dir.join("speed"))
-        .ok()
-        .and_then(|s| s.trim().parse::<i64>().ok())
+    read_sysfs_i64(path)
         .filter(|&v| v >= 0)
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(0)
 }
 
-pub fn is_healthy(net_dir: &Path, target_speed: u32) -> bool {
-    get_carrier(net_dir) == 1 && get_speed(net_dir) >= target_speed
-}
+
 
 pub fn is_wired_ethernet(net_dir: &Path) -> bool {
     if !net_dir.join("device").exists()
@@ -376,8 +404,8 @@ pub fn sleep_interruptible(duration: Duration, running: &AtomicBool) -> bool {
     running.load(Ordering::SeqCst)
 }
 
-pub fn monitor_once(config: &MonitorConfig, net_dir: &Path, running: &AtomicBool) {
-    if is_healthy(net_dir, config.target_speed) {
+pub fn monitor_once(config: &MonitorConfig, net_paths: &NetPaths, running: &AtomicBool) {
+    if net_paths.is_healthy(config.target_speed) {
         sleep_interruptible(
             Duration::from_secs_f64(config.check_interval.max(0.0)),
             running,
@@ -385,8 +413,8 @@ pub fn monitor_once(config: &MonitorConfig, net_dir: &Path, running: &AtomicBool
         return;
     }
 
-    let carrier = get_carrier(net_dir);
-    let speed = get_speed(net_dir);
+    let carrier = net_paths.carrier();
+    let speed = net_paths.speed();
     log_msg(
         "WARN",
         &format!(
@@ -417,8 +445,8 @@ pub fn monitor_once(config: &MonitorConfig, net_dir: &Path, running: &AtomicBool
             return;
         }
 
-        let carrier = get_carrier(net_dir);
-        let speed = get_speed(net_dir);
+        let carrier = net_paths.carrier();
+        let speed = net_paths.speed();
         log_msg(
             "INFO",
             &format!("Status after cycle {cycle}: carrier={carrier}, speed={speed} Mbps"),
@@ -453,30 +481,32 @@ mod tests {
     #[test]
     fn sysfs_healthy_and_degraded() {
         let dir = temp_dir("healthy");
-        fs::write(dir.join("carrier"), "1\n").unwrap();
-        fs::write(dir.join("speed"), "1000\n").unwrap();
-        assert_eq!(get_carrier(&dir), 1);
-        assert_eq!(get_speed(&dir), 1000);
-        assert!(is_healthy(&dir, 1000));
+        let paths = NetPaths::new(&dir);
+        fs::write(&paths.carrier, "1\n").unwrap();
+        fs::write(&paths.speed, "1000\n").unwrap();
+        assert_eq!(paths.carrier(), 1);
+        assert_eq!(paths.speed(), 1000);
+        assert!(paths.is_healthy(1000));
 
-        fs::write(dir.join("speed"), "100\n").unwrap();
-        assert!(!is_healthy(&dir, 1000));
+        fs::write(&paths.speed, "100\n").unwrap();
+        assert!(!paths.is_healthy(1000));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn sysfs_down_negative_and_missing() {
         let dir = temp_dir("down");
-        assert_eq!(get_carrier(&dir), 0);
-        assert_eq!(get_speed(&dir), 0);
-        assert!(!is_healthy(&dir, 1000));
+        let paths = NetPaths::new(&dir);
+        assert_eq!(paths.carrier(), 0);
+        assert_eq!(paths.speed(), 0);
+        assert!(!paths.is_healthy(1000));
 
-        fs::write(dir.join("carrier"), "1\n").unwrap();
-        fs::write(dir.join("speed"), "-1\n").unwrap();
-        assert_eq!(get_speed(&dir), 0);
+        fs::write(&paths.carrier, "1\n").unwrap();
+        fs::write(&paths.speed, "-1\n").unwrap();
+        assert_eq!(paths.speed(), 0);
 
-        fs::write(dir.join("speed"), "unknown\n").unwrap();
-        assert_eq!(get_speed(&dir), 0);
+        fs::write(&paths.speed, "unknown\n").unwrap();
+        assert_eq!(paths.speed(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 
