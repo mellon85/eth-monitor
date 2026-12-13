@@ -84,6 +84,63 @@ pub fn is_healthy(net_dir: &Path, target_speed: u32) -> bool {
     get_carrier(net_dir) == 1 && get_speed(net_dir) >= target_speed
 }
 
+pub fn is_wired_ethernet(net_dir: &Path) -> bool {
+    if !net_dir.join("device").exists()
+        || net_dir.join("wireless").exists()
+        || net_dir.join("phy80211").exists()
+    {
+        return false;
+    }
+    fs::read_to_string(net_dir.join("type"))
+        .ok()
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+}
+
+fn parse_default_route_ifaces(proc_route: &str) -> Vec<String> {
+    proc_route
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut cols = line.split_whitespace();
+            let iface = cols.next()?;
+            let dest = cols.next()?;
+            (dest == "00000000").then(|| iface.to_string())
+        })
+        .collect()
+}
+
+pub fn detect_default_eth_iface(
+    sysfs_root: &Path,
+    proc_route: Option<&str>,
+) -> Result<String, String> {
+    if let Some(route_table) = proc_route {
+        for iface in parse_default_route_ifaces(route_table) {
+            if is_wired_ethernet(&sysfs_root.join(&iface)) {
+                return Ok(iface);
+            }
+        }
+    }
+
+    let entries = fs::read_dir(sysfs_root)
+        .map_err(|err| format!("Failed to read {}: {err}", sysfs_root.display()))?;
+    let mut paths: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    paths.sort();
+
+    for path in paths {
+        if is_wired_ethernet(&path) {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                return Ok(name.to_string());
+            }
+        }
+    }
+
+    Err(format!(
+        "No physical Ethernet interface found in {}/",
+        sysfs_root.display()
+    ))
+}
+
 fn current_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
@@ -438,5 +495,44 @@ mod tests {
         assert_eq!(parse_cap_net_admin(without_cap), Some(false));
 
         assert_eq!(parse_cap_net_admin("Name:\teth-monitor\n"), None);
+    }
+
+    #[test]
+    fn detect_default_eth_skips_loopback_and_wireless() {
+        let root = temp_dir("sysfs");
+
+        let lo = root.join("lo");
+        fs::create_dir_all(&lo).unwrap();
+        fs::write(lo.join("type"), "772\n").unwrap();
+
+        let wifi = root.join("wlp2s0");
+        fs::create_dir_all(wifi.join("device")).unwrap();
+        fs::create_dir_all(wifi.join("wireless")).unwrap();
+        fs::write(wifi.join("type"), "1\n").unwrap();
+
+        let eth = root.join("enp5s0");
+        fs::create_dir_all(eth.join("device")).unwrap();
+        fs::write(eth.join("type"), "1\n").unwrap();
+
+        let eth2 = root.join("enp6s0");
+        fs::create_dir_all(eth2.join("device")).unwrap();
+        fs::write(eth2.join("type"), "1\n").unwrap();
+
+        // Fallback picks first sorted wired Ethernet interface
+        assert_eq!(
+            detect_default_eth_iface(&root, None).unwrap(),
+            "enp5s0"
+        );
+
+        // Route table prefers wired default-route interface over alphabetical order
+        let route = "Iface\tDestination\tGateway\n\
+                     wlp2s0\t00000000\t0100A8C0\n\
+                     enp6s0\t00000000\t0101A8C0\n";
+        assert_eq!(
+            detect_default_eth_iface(&root, Some(route)).unwrap(),
+            "enp6s0"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
