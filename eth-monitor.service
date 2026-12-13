@@ -1,0 +1,12 @@
+[Unit]
+Description=Ethernet Link Speed Monitor and Renegotiator
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/eth-monitor
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
